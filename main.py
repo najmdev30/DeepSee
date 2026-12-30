@@ -70,6 +70,7 @@ class Player(Base):
     xp = Column(Integer, default=0)
     level = Column(Integer, default=1)
     title_key = Column(String(32), default="titleBeginner")
+    avatar = Column(String(8), default="male")  # 'male' | 'female' cartoon avatar
     clan_id = Column(Integer, ForeignKey("clans.id"), nullable=True)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
     last_seen = Column(DateTime, default=lambda: datetime.now(timezone.utc))
@@ -168,6 +169,17 @@ class GlobalChallenge(Base):
 
 Base.metadata.create_all(engine)
 
+def _migrate():
+    """Additive, idempotent migrations for databases created by older builds."""
+    from sqlalchemy import inspect, text
+    insp = inspect(engine)
+    cols = {c["name"] for c in insp.get_columns("players")}
+    if "avatar" not in cols:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE players ADD COLUMN avatar VARCHAR(8) DEFAULT 'male'"))
+
+_migrate()
+
 # ---------------------------------------------------------------- helpers
 GAME_MODES = {"endless", "timeAttack", "survival", "daily", "multi", "review", "focus", "odd"}
 PERIODS = {"today", "week", "month", "year"}
@@ -262,10 +274,11 @@ def public_player(p: Player, totals: PlayerTotals | None) -> dict:
     return {
         "player_id": p.id,
         "username": p.username,
-        "is_guest": p.is_guest,
+        "is_guest": p.is_guest, "avatar": p.avatar or "male",
         "level": p.level,
         "xp": p.xp,
         "title_key": p.title_key,
+        "avatar": p.avatar or "male",
         "clan_id": p.clan_id,
         "created_at": p.created_at.isoformat() if p.created_at else None,
         "totals": {
@@ -358,10 +371,16 @@ async def _rate_limit(request: Request, call_next):
 # ---------------------------------------------------------------- schemas
 class GuestIn(BaseModel):
     install_id: str = Field(min_length=4, max_length=80)
+    avatar: str | None = None
 
 class RegisterIn(BaseModel):
     username: str = Field(min_length=3, max_length=24)
     password: str = Field(min_length=6, max_length=72)
+    avatar: str | None = None
+
+
+class AvatarIn(BaseModel):
+    avatar: str
 
 class LoginIn(BaseModel):
     username: str
@@ -394,13 +413,16 @@ def auth_guest(body: GuestIn):
     with SessionLocal() as db:
         p = db.scalar(select(Player).where(Player.guest_secret == secret_hash))
         if not p:
-            p = Player(is_guest=True, guest_secret=secret_hash)
+            p = Player(is_guest=True, guest_secret=secret_hash,
+                       avatar=body.avatar if body.avatar in ("male", "female") else "male")
             db.add(p)
             db.commit()
             db.refresh(p)
             t = PlayerTotals(player_id=p.id)
             db.add(t)
             db.commit()
+        if body.avatar in ("male", "female"):
+            p.avatar = body.avatar
         p.last_seen = utcnow()
         db.commit()
         t = totals_for(db, p.id)
@@ -418,6 +440,8 @@ def auth_register(body: RegisterIn, me: Player = Depends(get_player_dep)):
             raise HTTPException(409, "username already taken")
         p = db.get(Player, me.id)
         p.username = uname
+        if body.avatar in ("male", "female"):
+            p.avatar = body.avatar
         p.password_hash = hash_password(body.password)
         p.is_guest = False
         db.commit()
@@ -434,6 +458,17 @@ def auth_login(body: LoginIn):
         db.commit()
         t = totals_for(db, p.id)
         return {"token": make_token(p.id), "player": public_player(p, t)}
+
+@app.post("/me/avatar")
+def set_avatar(body: AvatarIn, me: Player = Depends(get_player_dep)):
+    if body.avatar not in ("male", "female"):
+        raise HTTPException(422, "avatar must be 'male' or 'female'")
+    with SessionLocal() as db:
+        p = db.get(Player, me.id)
+        p.avatar = body.avatar
+        db.commit()
+        return {"ok": True, "player": public_player(p, totals_for(db, p.id))}
+
 
 @app.get("/me")
 def me(player: Player = Depends(get_player_dep)):
@@ -597,7 +632,7 @@ def leaderboard(period: str, me: Player = Depends(get_player_dep)):
         rows = _board_rows(db, period, key)
         entries = [
             {"rank": i + 1, "player_id": p.id, "username": p.username,
-             "is_guest": p.is_guest, "level": p.level, "title_key": p.title_key,
+             "is_guest": p.is_guest, "avatar": p.avatar or "male", "level": p.level, "title_key": p.title_key,
              "score": ps.score, "rounds": ps.rounds}
             for i, (ps, p) in enumerate(rows)
         ]
@@ -628,7 +663,7 @@ def rivals(me: Player = Depends(get_player_dep), period: str = "month", around: 
         hi = min(len(rows), idx + around + 1)
         entries = [
             {"rank": i + 1, "player_id": p.id, "username": p.username,
-             "level": p.level, "score": ps.score, "is_me": p.id == me.id}
+             "level": p.level, "score": ps.score, "avatar": p.avatar or "male", "is_me": p.id == me.id}
             for i, (ps, p) in enumerate(rows[lo:hi], start=lo)
         ]
         return {"period": period, "entries": entries, "me": mine, "participants": participants}
@@ -694,7 +729,7 @@ def history_champions(period: str = "month"):
             .order_by(Champion.period_key.desc()).limit(36)).all()
         return {"period": period, "champions": [
             {"period_key": c.period_key, "player_id": p.id,
-             "username": p.username, "score": c.score} for c, p in rows]}
+             "username": p.username, "avatar": p.avatar or "male", "score": c.score} for c, p in rows]}
 
 # ---------------------------------------------------------------- achievements & rewards
 @app.get("/me/achievements")
@@ -815,7 +850,7 @@ def friends_board(period: str, me: Player = Depends(get_player_dep)):
             .order_by(PeriodScore.score.desc())).all()
         return {"period": period, "entries": [
             {"rank": i + 1, "player_id": p.id, "username": p.username,
-             "score": ps.score, "is_me": p.id == me.id}
+             "score": ps.score, "avatar": p.avatar or "male", "is_me": p.id == me.id}
             for i, (ps, p) in enumerate(rows)]}
 
 @app.post("/clans")

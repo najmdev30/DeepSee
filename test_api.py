@@ -87,3 +87,13 @@ def test_clan_flow():
     assert "clans" in board
     assert client.get("/online/count").json()["total_players"] >= 1
     assert client.get("/health").json()["ok"] is True
+
+
+def test_avatar_flow():
+    g = guest()
+    token = g["token"]
+    r = client.post("/me/avatar", json={"avatar": "female"}, headers=auth(token))
+    assert r.status_code == 200 and r.json()["player"]["avatar"] == "female"
+    assert client.post("/me/avatar", json={"avatar": "robot"}, headers=auth(token)).status_code == 422
+    me = client.get("/me", headers=auth(token)).json()
+    assert me["avatar"] == "female"
