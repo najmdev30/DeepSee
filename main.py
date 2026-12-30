@@ -70,7 +70,8 @@ class Player(Base):
     xp = Column(Integer, default=0)
     level = Column(Integer, default=1)
     title_key = Column(String(32), default="titleBeginner")
-    avatar = Column(String(8), default="male")  # 'male' | 'female' cartoon avatar
+    avatar = Column(String(10), default="male1")  # cartoon avatar id: male1..5 / female1..5
+    country = Column(String(2), default="")  # ISO country code, e.g. EG
     clan_id = Column(Integer, ForeignKey("clans.id"), nullable=True)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
     last_seen = Column(DateTime, default=lambda: datetime.now(timezone.utc))
@@ -176,12 +177,25 @@ def _migrate():
     cols = {c["name"] for c in insp.get_columns("players")}
     if "avatar" not in cols:
         with engine.begin() as conn:
-            conn.execute(text("ALTER TABLE players ADD COLUMN avatar VARCHAR(8) DEFAULT 'male'"))
+            conn.execute(text("ALTER TABLE players ADD COLUMN avatar VARCHAR(10) DEFAULT 'male1'"))
+    if "country" not in cols:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE players ADD COLUMN country VARCHAR(2) DEFAULT ''"))
 
 _migrate()
 
 # ---------------------------------------------------------------- helpers
 GAME_MODES = {"endless", "timeAttack", "survival", "daily", "multi", "review", "focus", "odd"}
+AVATARS = {f"male{i}" for i in range(1, 6)} | {f"female{i}" for i in range(1, 6)}
+
+def norm_avatar(a):
+    if a == "male": return "male1"
+    if a == "female": return "female1"
+    return a if a in AVATARS else "male1"
+
+def norm_country(c):
+    c = (c or "").strip().upper()
+    return c if len(c) == 2 and c.isalpha() else ""
 PERIODS = {"today", "week", "month", "year"}
 
 def utcnow() -> datetime:
@@ -274,11 +288,12 @@ def public_player(p: Player, totals: PlayerTotals | None) -> dict:
     return {
         "player_id": p.id,
         "username": p.username,
-        "is_guest": p.is_guest, "avatar": p.avatar or "male",
+        "is_guest": p.is_guest, "avatar": norm_avatar(p.avatar), "country": p.country or "",
         "level": p.level,
         "xp": p.xp,
         "title_key": p.title_key,
-        "avatar": p.avatar or "male",
+        "avatar": norm_avatar(p.avatar),
+        "country": p.country or "",
         "clan_id": p.clan_id,
         "created_at": p.created_at.isoformat() if p.created_at else None,
         "totals": {
@@ -372,15 +387,22 @@ async def _rate_limit(request: Request, call_next):
 class GuestIn(BaseModel):
     install_id: str = Field(min_length=4, max_length=80)
     avatar: str | None = None
+    country: str | None = None
 
 class RegisterIn(BaseModel):
     username: str = Field(min_length=3, max_length=24)
     password: str = Field(min_length=6, max_length=72)
     avatar: str | None = None
+    country: str | None = None
 
 
 class AvatarIn(BaseModel):
     avatar: str
+
+
+class ProfileIn(BaseModel):
+    avatar: str | None = None
+    country: str | None = None
 
 class LoginIn(BaseModel):
     username: str
@@ -414,15 +436,18 @@ def auth_guest(body: GuestIn):
         p = db.scalar(select(Player).where(Player.guest_secret == secret_hash))
         if not p:
             p = Player(is_guest=True, guest_secret=secret_hash,
-                       avatar=body.avatar if body.avatar in ("male", "female") else "male")
+                       avatar=norm_avatar(body.avatar),
+                       country=norm_country(body.country))
             db.add(p)
             db.commit()
             db.refresh(p)
             t = PlayerTotals(player_id=p.id)
             db.add(t)
             db.commit()
-        if body.avatar in ("male", "female"):
-            p.avatar = body.avatar
+        if body.avatar:
+            p.avatar = norm_avatar(body.avatar)
+        if body.country:
+            p.country = norm_country(body.country)
         p.last_seen = utcnow()
         db.commit()
         t = totals_for(db, p.id)
@@ -440,8 +465,10 @@ def auth_register(body: RegisterIn, me: Player = Depends(get_player_dep)):
             raise HTTPException(409, "username already taken")
         p = db.get(Player, me.id)
         p.username = uname
-        if body.avatar in ("male", "female"):
-            p.avatar = body.avatar
+        if body.avatar:
+            p.avatar = norm_avatar(body.avatar)
+        if body.country:
+            p.country = norm_country(body.country)
         p.password_hash = hash_password(body.password)
         p.is_guest = False
         db.commit()
@@ -461,11 +488,24 @@ def auth_login(body: LoginIn):
 
 @app.post("/me/avatar")
 def set_avatar(body: AvatarIn, me: Player = Depends(get_player_dep)):
-    if body.avatar not in ("male", "female"):
-        raise HTTPException(422, "avatar must be 'male' or 'female'")
+    if body.avatar not in AVATARS and body.avatar not in ("male", "female"):
+        raise HTTPException(422, "unknown avatar")
     with SessionLocal() as db:
         p = db.get(Player, me.id)
-        p.avatar = body.avatar
+        p.avatar = norm_avatar(body.avatar)
+        db.commit()
+        return {"ok": True, "player": public_player(p, totals_for(db, p.id))}
+
+
+@app.post("/me/profile")
+def set_profile(body: ProfileIn, me: Player = Depends(get_player_dep)):
+    """Update avatar and/or country of the current player."""
+    with SessionLocal() as db:
+        p = db.get(Player, me.id)
+        if body.avatar:
+            p.avatar = norm_avatar(body.avatar)
+        if body.country is not None:
+            p.country = norm_country(body.country)
         db.commit()
         return {"ok": True, "player": public_player(p, totals_for(db, p.id))}
 
@@ -623,24 +663,87 @@ def _rank_delta(db, period: str, player_id: int) -> int | None:
         return None
     return cur["rank"] - prev["rank"]
 
+def _period_bounds(period: str):
+    """(start, end) UTC datetimes of the current period."""
+    now = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+    if period == "today":
+        return now, now + timedelta(days=1)
+    if period == "week":
+        start = now - timedelta(days=now.weekday())
+        return start, start + timedelta(days=7)
+    if period == "month":
+        start = now.replace(day=1)
+        end = (start + timedelta(days=32)).replace(day=1)
+        return start, end
+    start = now.replace(month=1, day=1)
+    return start, start.replace(year=start.year + 1)
+
+
+def _filtered_entries(db, period: str, key: str, country: str = "", mode: str = ""):
+    """Sorted (best first) board entries with optional country / mode filters."""
+    players = {p.id: p for p in db.scalars(select(Player)).all()}
+    agg = {}  # player_id -> (score, rounds)
+    if mode:
+        start, end = _period_bounds(period)
+        rows = db.execute(
+            select(RoundResult.player_id, func.sum(RoundResult.score),
+                   func.count())
+            .where(RoundResult.mode == mode,
+                   RoundResult.played_at >= start,
+                   RoundResult.played_at < end)
+            .group_by(RoundResult.player_id)).all()
+        for pid, total, rounds in rows:
+            agg[pid] = (int(total or 0), int(rounds or 0))
+    else:
+        rows = db.execute(
+            select(PeriodScore).where(PeriodScore.period_type == period,
+                                      PeriodScore.period_key == key)).scalars().all()
+        for ps in rows:
+            agg[ps.player_id] = (ps.score, ps.rounds)
+    items = []
+    for pid, (score, rounds) in agg.items():
+        p = players.get(pid)
+        if not p:
+            continue
+        if country and (p.country or "") != country:
+            continue
+        items.append((score, rounds, p))
+    items.sort(key=lambda x: (-x[0], x[2].id))
+    return [
+        {"rank": i + 1, "player_id": p.id, "username": p.username,
+         "is_guest": p.is_guest, "avatar": norm_avatar(p.avatar),
+         "country": p.country or "", "level": p.level,
+         "title_key": p.title_key, "score": score, "rounds": rounds}
+        for i, (score, rounds, p) in enumerate(items)
+    ]
+
+
 @app.get("/leaderboards/{period}")
-def leaderboard(period: str, me: Player = Depends(get_player_dep)):
+def leaderboard(period: str, me: Player = Depends(get_player_dep),
+                country: str = "", mode: str = ""):
     if period not in PERIODS:
         raise HTTPException(404, "unknown period")
+    if mode and mode not in GAME_MODES:
+        raise HTTPException(422, "unknown mode")
+    country = norm_country(country)
     key = period_key(period)
     with SessionLocal() as db:
-        rows = _board_rows(db, period, key)
-        entries = [
-            {"rank": i + 1, "player_id": p.id, "username": p.username,
-             "is_guest": p.is_guest, "avatar": p.avatar or "male", "level": p.level, "title_key": p.title_key,
-             "score": ps.score, "rounds": ps.rounds}
-            for i, (ps, p) in enumerate(rows)
-        ]
-        mine, participants, _, _ = _rank_of(db, period, key, me.id)
+        all_entries = _filtered_entries(db, period, key, country, mode)
+        entries = all_entries[:100]
+        mine = None
+        for e in all_entries:
+            if e["player_id"] == me.id:
+                above = all_entries[e["rank"] - 2] if e["rank"] > 1 else None
+                mine = {"rank": e["rank"], "score": e["score"],
+                        "rounds": e["rounds"],
+                        "gap_to_above": (above["score"] - e["score"]) if above else 0}
+                break
         return {
             "period": period, "period_key": key, "entries": entries,
-            "participants": participants, "me": mine,
-            "my_rank_delta_vs_prev_period": _rank_delta(db, period, me.id),
+            "participants": len(all_entries), "me": mine,
+            "country_filter": country, "mode_filter": mode,
+            "my_rank_delta_vs_prev_period": (
+                _rank_delta(db, period, me.id) if not country and not mode else None),
         }
 
 @app.get("/rivals")
@@ -663,7 +766,7 @@ def rivals(me: Player = Depends(get_player_dep), period: str = "month", around: 
         hi = min(len(rows), idx + around + 1)
         entries = [
             {"rank": i + 1, "player_id": p.id, "username": p.username,
-             "level": p.level, "score": ps.score, "avatar": p.avatar or "male", "is_me": p.id == me.id}
+             "level": p.level, "score": ps.score, "avatar": norm_avatar(p.avatar), "country": p.country or "", "is_me": p.id == me.id}
             for i, (ps, p) in enumerate(rows[lo:hi], start=lo)
         ]
         return {"period": period, "entries": entries, "me": mine, "participants": participants}
@@ -729,7 +832,7 @@ def history_champions(period: str = "month"):
             .order_by(Champion.period_key.desc()).limit(36)).all()
         return {"period": period, "champions": [
             {"period_key": c.period_key, "player_id": p.id,
-             "username": p.username, "avatar": p.avatar or "male", "score": c.score} for c, p in rows]}
+             "username": p.username, "avatar": norm_avatar(p.avatar), "country": p.country or "", "score": c.score} for c, p in rows]}
 
 # ---------------------------------------------------------------- achievements & rewards
 @app.get("/me/achievements")
@@ -850,7 +953,7 @@ def friends_board(period: str, me: Player = Depends(get_player_dep)):
             .order_by(PeriodScore.score.desc())).all()
         return {"period": period, "entries": [
             {"rank": i + 1, "player_id": p.id, "username": p.username,
-             "score": ps.score, "avatar": p.avatar or "male", "is_me": p.id == me.id}
+             "score": ps.score, "avatar": norm_avatar(p.avatar), "country": p.country or "", "is_me": p.id == me.id}
             for i, (ps, p) in enumerate(rows)]}
 
 @app.post("/clans")

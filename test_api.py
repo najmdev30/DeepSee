@@ -93,7 +93,25 @@ def test_avatar_flow():
     g = guest()
     token = g["token"]
     r = client.post("/me/avatar", json={"avatar": "female"}, headers=auth(token))
-    assert r.status_code == 200 and r.json()["player"]["avatar"] == "female"
+    assert r.status_code == 200 and r.json()["player"]["avatar"] == "female1"
     assert client.post("/me/avatar", json={"avatar": "robot"}, headers=auth(token)).status_code == 422
     me = client.get("/me", headers=auth(token)).json()
-    assert me["avatar"] == "female"
+    assert me["avatar"] == "female1"
+
+def test_country_profile_and_board_filters():
+    g = guest()
+    token = g["token"]
+    r = client.post("/me/profile", json={"avatar": "female3", "country": "eg"}, headers=auth(token))
+    assert r.status_code == 200, r.text
+    assert r.json()["player"]["avatar"] == "female3"
+    assert r.json()["player"]["country"] == "EG"
+    submit(token)
+    eg = client.get("/leaderboards/today", params={"country": "EG"}, headers=auth(token)).json()
+    assert eg["participants"] >= 1
+    assert all(e["country"] == "EG" for e in eg["entries"])
+    sa = client.get("/leaderboards/today", params={"country": "SA"}, headers=auth(token)).json()
+    assert all(e["player_id"] != g["player"]["player_id"] for e in sa["entries"])
+    bymode = client.get("/leaderboards/today", params={"mode": "endless"}, headers=auth(token)).json()
+    assert bymode["participants"] >= 1
+    badmode = client.get("/leaderboards/today", params={"mode": "nope"}, headers=auth(token))
+    assert badmode.status_code == 422
